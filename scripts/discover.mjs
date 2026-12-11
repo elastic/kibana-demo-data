@@ -11,10 +11,11 @@
  *  - a rich, 11-tab Discover session created in every space, plus a
  *    dashboard embedding that session
  *  - two more dashboards per space: an "Embeddables Showcase" (Lens charts,
- *    ES|QL charts, Discover, aiops, controls, links, image) and an "Edge Cases"
+ *    ES|QL charts, Discover, aiops, controls, links, image, Vega, custom
+ *    content, change point grid) and an "Edge Cases"
  *    dashboard (errors, missing references, no data, odd sizes/markup, ...)
  *  - in the oblt space, an "Observability Embeddables" dashboard (ML,
- *    Synthetics, SLOs) with an ML job, Synthetics monitors + pings and SLOs
+ *    Synthetics, SLOs, APM service map) with an ML job, Synthetics monitors + pings and SLOs
  *
  * Every tab and the dashboard store an explicit time_range, so they show
  * data regardless of the viewer's own default time range - as long as
@@ -600,6 +601,16 @@ async function createDashboard(space, sessionId) {
 const getShowcaseDashboardId = (space) => `demo-embeddables-dashboard-${space.id}`;
 const getEdgeCasesDashboardId = (space) => `demo-edge-cases-dashboard-${space.id}`;
 
+// A dashboard section that opens with a markdown note naming the embeddables it holds.
+const SECTION_NOTE_HEIGHT = 3;
+const section = (title, y, note, panels) => ({
+  title, collapsed: false, grid: { y },
+  panels: [
+    { type: 'markdown', grid: { x: 0, y: 0, w: 48, h: SECTION_NOTE_HEIGHT }, config: { content: note } },
+    ...panels.map((panel) => ({ ...panel, grid: { ...panel.grid, y: panel.grid.y + SECTION_NOTE_HEIGHT } })),
+  ],
+});
+
 function buildDashboards(space, dataViewId, sessionId) {
   const dsl = { type: 'data_view_spec', index_pattern: LOGS_INDEX, time_field: '@timestamp' };
   const esql = (query) => ({ type: 'esql', query });
@@ -628,33 +639,69 @@ function buildDashboards(space, dataViewId, sessionId) {
       },
     ],
     panels: [
-      md('## Embeddables Showcase\nLens charts, ES|QL charts, Discover, aiops, links and an image.\n\nPinned controls above filter the data view backed panels.', grid(0, 0, 16, 8)),
-      vis({ type: 'metric', data_source: dsl, metrics: [{ type: 'primary', operation: 'count' }] }, grid(16, 0, 8, 8)),
-      vis({ type: 'metric', data_source: esql(`FROM ${LOGS_INDEX} | WHERE host.name == ?host | STATS avg_ms = AVG(response_time_ms)`), metrics: [{ type: 'primary', operation: 'value', column: 'avg_ms' }], title: 'Avg response time (ES|QL host control)' }, grid(24, 0, 8, 8)),
-      vis({ type: 'legacy_metric', data_source: dsl, metric: { operation: 'unique_count', field: 'host.name' } }, grid(32, 0, 8, 8)),
-      vis({ type: 'gauge', data_source: dsl, metric: { operation: 'average', field: 'response_time_ms' } }, grid(40, 0, 8, 8)),
-      vis({ type: 'xy', layers: [{ type: 'line', data_source: dsl, x: { operation: 'date_histogram', field: '@timestamp' }, y: [{ operation: 'count' }] }] }, grid(0, 8, 24, 12)),
-      vis({
-        type: 'xy',
-        layers: [{ type: 'area', data_source: esql(`FROM ${LOGS_INDEX} | STATS c = COUNT() BY ${bucket}, log.level`), x: { column: bucket }, y: [{ column: 'c' }], breakdown_by: { column: 'log.level' } }],
-      }, grid(24, 8, 24, 12)),
-      vis({ type: 'xy', layers: [{ type: 'bar', data_source: dsl, x: terms('service.name'), y: [{ operation: 'average', field: 'bytes' }] }] }, grid(0, 20, 16, 12)),
-      vis({ type: 'pie', data_source: dsl, metrics: [{ operation: 'count' }], group_by: [terms('log.level')] }, grid(16, 20, 16, 12)),
-      vis({ type: 'pie', donut_hole: 'm', data_source: dsl, metrics: [{ operation: 'count' }], group_by: [terms('service.name')] }, grid(32, 20, 16, 12)),
-      vis({ type: 'data_table', data_source: dsl, metrics: [{ operation: 'count' }, { operation: 'average', field: 'response_time_ms' }], rows: [terms('service.name'), terms('url.path', 10)] }, grid(0, 32, 24, 12)),
-      vis({ type: 'heatmap', data_source: dsl, metric: { operation: 'count' }, x: terms('service.name'), y: terms('log.level') }, grid(24, 32, 24, 12)),
-      vis({ type: 'treemap', data_source: dsl, metrics: [{ operation: 'count' }], group_by: [terms('service.name')] }, grid(0, 44, 16, 12)),
-      vis({ type: 'mosaic', data_source: dsl, metric: { operation: 'count' }, group_by: [terms('service.name')], group_breakdown_by: [terms('log.level')] }, grid(16, 44, 16, 12)),
-      vis({ type: 'waffle', data_source: dsl, metrics: [{ operation: 'count' }], group_by: [terms('log.level')] }, grid(32, 44, 16, 12)),
-      vis({ type: 'tag_cloud', data_source: dsl, metric: { operation: 'count' }, tag_by: terms('url.path', 20) }, grid(0, 56, 16, 12)),
-      { type: 'field_stats_table', grid: grid(16, 56, 32, 12), config: { view_type: 'dataview', data_view_id: dataViewId, show_distributions: true } },
-      { type: 'field_stats_table', grid: grid(0, 68, 24, 12), config: { view_type: 'esql', query: { esql: `FROM ${LOGS_INDEX}` } } },
-      { type: 'aiops_change_point_chart', grid: grid(24, 68, 24, 12), config: { data_view_id: dataViewId, view_type: 'charts', aggregation_function: 'avg', metric_field: 'response_time_ms', split_field: 'service.name' } },
-      { type: 'aiops_log_rate_analysis', grid: grid(0, 80, 24, 14), config: { data_view_id: dataViewId } },
-      { type: 'aiops_pattern_analysis', grid: grid(24, 80, 24, 14), config: { data_view_id: dataViewId, field_name: 'message' } },
-      { type: 'discover_session', grid: grid(0, 94, 32, 16), config: { ref_id: sessionId } },
-      { type: 'links', grid: grid(32, 94, 16, 8), config: { layout: 'vertical', links: [{ type: 'externalLink', label: 'Kibana docs', destination: 'https://www.elastic.co/docs/explore-analyze/dashboards' }] } },
-      { type: 'image', grid: grid(32, 102, 16, 8), config: { image_config: { src: { type: 'url', url: 'https://www.elastic.co/static-res/images/elastic-logo-200.png' }, alt_text: 'Elastic logo', object_fit: 'contain' } } },
+      md('## Embeddables Showcase\nOne section per embeddable family. Each section starts with a note listing its embeddable types.\n\nPinned controls above (`options_list_control`, `range_slider_control`, `time_slider_control`, `esql_control`) filter the panels below.', grid(0, 0, 48, 5)),
+      section('Lens: metrics', 1, 'Lens (`vis`) metric charts: **metric** (data view and ES|QL, the latter driven by the ES|QL host control), **legacy_metric** and **gauge**.', [
+        vis({ type: 'metric', data_source: dsl, metrics: [{ type: 'primary', operation: 'count' }] }, grid(0, 0, 12, 8)),
+        vis({ type: 'metric', data_source: esql(`FROM ${LOGS_INDEX} | WHERE host.name == ?host | STATS avg_ms = AVG(response_time_ms)`), metrics: [{ type: 'primary', operation: 'value', column: 'avg_ms' }], title: 'Avg response time (ES|QL host control)' }, grid(12, 0, 12, 8)),
+        vis({ type: 'legacy_metric', data_source: dsl, metric: { operation: 'unique_count', field: 'host.name' } }, grid(24, 0, 12, 8)),
+        vis({ type: 'gauge', data_source: dsl, metric: { operation: 'average', field: 'response_time_ms' } }, grid(36, 0, 12, 8)),
+      ]),
+      section('Lens: charts', 2, 'Lens (`vis`) charts: **xy** line (data view), area (ES|QL) and bar, **pie**, donut, **data_table**, **heatmap**, **treemap**, **mosaic**, **waffle** and **tag_cloud**.', [
+        vis({ type: 'xy', layers: [{ type: 'line', data_source: dsl, x: { operation: 'date_histogram', field: '@timestamp' }, y: [{ operation: 'count' }] }] }, grid(0, 0, 24, 12)),
+        vis({
+          type: 'xy',
+          layers: [{ type: 'area', data_source: esql(`FROM ${LOGS_INDEX} | STATS c = COUNT() BY ${bucket}, log.level`), x: { column: bucket }, y: [{ column: 'c' }], breakdown_by: { column: 'log.level' } }],
+        }, grid(24, 0, 24, 12)),
+        vis({ type: 'xy', layers: [{ type: 'bar', data_source: dsl, x: terms('service.name'), y: [{ operation: 'average', field: 'bytes' }] }] }, grid(0, 12, 16, 12)),
+        vis({ type: 'pie', data_source: dsl, metrics: [{ operation: 'count' }], group_by: [terms('log.level')] }, grid(16, 12, 16, 12)),
+        vis({ type: 'pie', donut_hole: 'm', data_source: dsl, metrics: [{ operation: 'count' }], group_by: [terms('service.name')] }, grid(32, 12, 16, 12)),
+        vis({ type: 'data_table', data_source: dsl, metrics: [{ operation: 'count' }, { operation: 'average', field: 'response_time_ms' }], rows: [terms('service.name'), terms('url.path', 10)] }, grid(0, 24, 24, 12)),
+        vis({ type: 'heatmap', data_source: dsl, metric: { operation: 'count' }, x: terms('service.name'), y: terms('log.level') }, grid(24, 24, 24, 12)),
+        vis({ type: 'treemap', data_source: dsl, metrics: [{ operation: 'count' }], group_by: [terms('service.name')] }, grid(0, 36, 12, 12)),
+        vis({ type: 'mosaic', data_source: dsl, metric: { operation: 'count' }, group_by: [terms('service.name')], group_breakdown_by: [terms('log.level')] }, grid(12, 36, 12, 12)),
+        vis({ type: 'waffle', data_source: dsl, metrics: [{ operation: 'count' }], group_by: [terms('log.level')] }, grid(24, 36, 12, 12)),
+        vis({ type: 'tag_cloud', data_source: dsl, metric: { operation: 'count' }, tag_by: terms('url.path', 20) }, grid(36, 36, 12, 12)),
+      ]),
+      section('Data exploration', 3, '**field_stats_table** (data view and ES|QL) and **discover_session** (the multi-tab "Discover Demo" session).', [
+        { type: 'field_stats_table', grid: grid(0, 0, 24, 12), config: { view_type: 'dataview', data_view_id: dataViewId, show_distributions: true } },
+        { type: 'field_stats_table', grid: grid(24, 0, 24, 12), config: { view_type: 'esql', query: { esql: `FROM ${LOGS_INDEX}` } } },
+        { type: 'discover_session', grid: grid(0, 12, 48, 16), config: { ref_id: sessionId } },
+      ]),
+      section('AIOps', 4, '**aiops_change_point_chart**, **aiops_log_rate_analysis**, **aiops_pattern_analysis** and Discover\'s ES|QL **change_point_grid**.', [
+        { type: 'aiops_change_point_chart', grid: grid(0, 0, 24, 12), config: { data_view_id: dataViewId, view_type: 'charts', aggregation_function: 'avg', metric_field: 'response_time_ms', split_field: 'service.name' } },
+        { type: 'change_point_grid', grid: grid(24, 0, 24, 12), config: { title: 'Change point grid', esql: `FROM ${LOGS_INDEX} | STATS c = COUNT() BY bucket = BUCKET(@timestamp, 5 minutes) | CHANGE_POINT c ON bucket` } },
+        { type: 'aiops_log_rate_analysis', grid: grid(0, 12, 24, 14), config: { data_view_id: dataViewId } },
+        { type: 'aiops_pattern_analysis', grid: grid(24, 12, 24, 14), config: { data_view_id: dataViewId, field_name: 'message' } },
+      ]),
+      section('Custom visualizations', 5, '**vega** (a Vega-Lite spec querying Elasticsearch) and **custom_content** (an ES|QL query rendered through a Liquid HTML template).', [
+        {
+          type: 'vega', grid: grid(0, 0, 24, 12),
+          config: {
+            title: 'Vega: requests by service',
+            spec: { format: 'hjson', value: `{
+  $schema: https://vega.github.io/schema/vega-lite/v5.json
+  data: {
+    url: { '%context%': true, '%timefield%': '@timestamp', index: '${LOGS_INDEX}', body: { size: 0, aggs: { s: { terms: { field: 'service.name' } } } } }
+    format: { property: 'aggregations.s.buckets' }
+  }
+  mark: bar
+  encoding: { x: { field: 'key', type: 'nominal', title: 'service' }, y: { field: 'doc_count', type: 'quantitative', title: 'requests' } }
+}` },
+          },
+        },
+        {
+          type: 'custom_content', grid: grid(24, 0, 24, 12),
+          config: {
+            title: 'Custom content: requests by service',
+            esql_query: [`FROM ${LOGS_INDEX} | STATS c = COUNT() BY service.name | SORT c DESC`],
+            template: '{% for row in rows %}<div style="margin:4px 0">{{ row["service.name"].value }} <div style="background:#0b64dd;height:8px;width:{{ row["c"].pct }}%"></div></div>{% endfor %}',
+          },
+        },
+      ]),
+      section('Content', 6, '**markdown** (these notes), **links** and **image**.', [
+        { type: 'links', grid: grid(0, 0, 24, 8), config: { layout: 'vertical', links: [{ type: 'externalLink', label: 'Kibana docs', destination: 'https://www.elastic.co/docs/explore-analyze/dashboards' }] } },
+        { type: 'image', grid: grid(24, 0, 24, 8), config: { image_config: { src: { type: 'url', url: 'https://www.elastic.co/static-res/images/elastic-logo-200.png' }, alt_text: 'Elastic logo', object_fit: 'contain' } } },
+      ]),
     ],
   };
 
@@ -890,19 +937,29 @@ async function createObservabilityDashboard(space, dataViewId) {
     description: 'ML anomaly detection, Synthetics and SLO embeddables, backed by a demo ML job, Synthetics monitors and SLOs.',
     time_range: RECENT_TIME_RANGE,
     panels: [
-      panel('markdown', { content: `## Observability embeddables\nML job \`${ML_JOB_ID}\`, Synthetics monitors tagged \`demo\` and two demo SLOs, all over \`${LOGS_INDEX}\` data. SLO alerts appear about a minute after setup.` }, grid(0, 0, 48, 4)),
-      panel('ml_anomaly_swimlane', { title: 'Anomaly swim lane (overall)', job_ids: [ML_JOB_ID], swimlane_type: 'overall' }, grid(0, 4, 24, 10)),
-      panel('ml_anomaly_swimlane', { title: 'Anomaly swim lane (by service)', job_ids: [ML_JOB_ID], swimlane_type: 'viewBy', view_by: 'service.name' }, grid(24, 4, 24, 10)),
-      panel('ml_anomaly_charts', { title: 'Anomaly charts', job_ids: [ML_JOB_ID], max_series_to_plot: 4 }, grid(0, 14, 24, 16)),
-      panel('ml_single_metric_viewer', { title: 'Single metric viewer: payments', job_ids: [ML_JOB_ID], selected_detector_index: 0, selected_entities: { 'service.name': 'payments' } }, grid(24, 14, 24, 16)),
-      panel('field_stats_table', { title: 'Field statistics', view_type: 'dataview', data_view_id: dataViewId, show_distributions: true }, grid(0, 30, 48, 14)),
-      panel('synthetics_stats_overview', { title: 'Synthetics stats overview' }, grid(0, 44, 16, 8)),
-      panel('synthetics_monitors', { title: 'Synthetics monitors', view: 'cardView', filters: { tags: [{ label: 'demo', value: 'demo' }] } }, grid(16, 44, 32, 12)),
-      panel('slo_overview', { title: 'SLO overview: availability', overview_mode: 'single', slo_id: availability }, grid(0, 56, 12, 8)),
-      panel('slo_overview', { title: 'SLO overview: by status', overview_mode: 'groups', group_filters: { group_by: 'status' } }, grid(12, 56, 36, 8)),
-      panel('slo_error_budget', { title: 'SLO error budget', slo_id: availability }, grid(0, 64, 24, 12)),
-      panel('slo_burn_rate', { title: 'SLO burn rate', slo_id: availability, duration: '6h' }, grid(24, 64, 24, 12)),
-      panel('slo_alerts', { title: 'SLO alerts', slos: [{ slo_id: availability }] }, grid(0, 76, 48, 14)),
+      panel('markdown', { content: `## Observability embeddables\nML job \`${ML_JOB_ID}\`, Synthetics monitors tagged \`demo\`, two demo SLOs and APM traces. One section per solution area, each opening with a note listing its embeddable types.` }, grid(0, 0, 48, 4)),
+      section('Machine learning', 1, `**ml_anomaly_swimlane** (overall and by service), **ml_anomaly_charts**, **ml_single_metric_viewer** and **field_stats_table**, all over the \`${ML_JOB_ID}\` job and \`${LOGS_INDEX}\`.`, [
+        panel('ml_anomaly_swimlane', { title: 'Anomaly swim lane (overall)', job_ids: [ML_JOB_ID], swimlane_type: 'overall' }, grid(0, 0, 24, 10)),
+        panel('ml_anomaly_swimlane', { title: 'Anomaly swim lane (by service)', job_ids: [ML_JOB_ID], swimlane_type: 'viewBy', view_by: 'service.name' }, grid(24, 0, 24, 10)),
+        panel('ml_anomaly_charts', { title: 'Anomaly charts', job_ids: [ML_JOB_ID], max_series_to_plot: 4 }, grid(0, 10, 24, 16)),
+        panel('ml_single_metric_viewer', { title: 'Single metric viewer: payments', job_ids: [ML_JOB_ID], selected_detector_index: 0, selected_entities: { 'service.name': 'payments' } }, grid(24, 10, 24, 16)),
+        panel('field_stats_table', { title: 'Field statistics', view_type: 'dataview', data_view_id: dataViewId, show_distributions: true }, grid(0, 26, 48, 14)),
+      ]),
+      section('Synthetics', 2, '**synthetics_stats_overview** and **synthetics_monitors** (card view, monitors tagged `demo`): 2 monitors up, 1 down.', [
+        panel('synthetics_stats_overview', { title: 'Synthetics stats overview' }, grid(0, 0, 16, 8)),
+        panel('synthetics_monitors', { title: 'Synthetics monitors', view: 'cardView', filters: { tags: [{ label: 'demo', value: 'demo' }] } }, grid(16, 0, 32, 12)),
+      ]),
+      section('SLOs', 3, '**slo_overview** (single SLO and grouped by status), **slo_error_budget**, **slo_burn_rate** and **slo_alerts**. Alerts appear about a minute after setup.', [
+        panel('slo_overview', { title: 'SLO overview: availability', overview_mode: 'single', slo_id: availability }, grid(0, 0, 12, 8)),
+        panel('slo_overview', { title: 'SLO overview: by status', overview_mode: 'groups', group_filters: { group_by: 'status' } }, grid(12, 0, 36, 8)),
+        panel('slo_error_budget', { title: 'SLO error budget', slo_id: availability }, grid(0, 8, 24, 12)),
+        panel('slo_burn_rate', { title: 'SLO burn rate', slo_id: availability, duration: '6h' }, grid(24, 8, 24, 12)),
+        panel('slo_alerts', { title: 'SLO alerts', slos: [{ slo_id: availability }] }, grid(0, 20, 48, 14)),
+      ]),
+      // Needs APM traces, which synthtrace seeds when this script runs from a Kibana checkout.
+      section('APM', 4, '**apm_service_map**. Empty unless the script ran from a Kibana checkout, which seeds APM traces via synthtrace.', [
+        panel('apm_service_map', { title: 'APM service map' }, grid(0, 0, 48, 16)),
+      ]),
     ],
   };
   const result = await kbnFetch(`/api/dashboards/${getObservabilityDashboardId(space)}`, { method: 'PUT', space: space.id, body });
@@ -934,7 +991,7 @@ async function main() {
   log('Discover demo dataset installed. Open the Discover sessions:');
   for (const space of SPACES) log(`Demo session: ${KIBANA_URL}${DEV_PREFIX}/s/${space.id}/app/discover#/view/${getDiscoverSessionId(space)}`);
   for (const space of SPACES) {
-    const ids = [getShowcaseDashboardId(space), getEdgeCasesDashboardId(space), ...(space === OBLT_SPACE ? [getObservabilityDashboardId(space)] : [])];
+    const ids = [getDashboardId(space), getShowcaseDashboardId(space), getEdgeCasesDashboardId(space), ...(space === OBLT_SPACE ? [getObservabilityDashboardId(space)] : [])];
     for (const id of ids) log(`Demo dashboard: ${KIBANA_URL}${DEV_PREFIX}/s/${space.id}/app/dashboards#/view/${id}`);
   }
 }
