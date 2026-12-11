@@ -214,7 +214,7 @@ async function esBulk(ndjsonLines) {
   }
   const json = text ? JSON.parse(text) : undefined;
   if (json.errors) {
-    const firstError = json.items.find((item) => item.index?.error);
+    const firstError = json.items.find((item) => item.index?.error || item.create?.error);
     throw new Error(`Bulk indexing had errors: ${JSON.stringify(firstError)}`);
   }
   return json;
@@ -811,22 +811,29 @@ async function seedMlJob() {
   await kbnFetch('/api/ml/saved_objects/sync');
 }
 
-async function seedSynthetics(space) {
-  // A private location needs a Fleet agent policy. No agent runs it: the pings below are synthetic.
+// A private location needs a Fleet agent policy. No agent runs it: the pings are synthetic.
+// Both live in the demo space: space-aware Fleet rejects a location shared wider than its policy.
+async function createPrivateLocation(space) {
   try {
-    await kbnFetch(`/api/fleet/agent_policies/${SYNTHETICS_POLICY_ID}`);
+    await kbnFetch(`/api/fleet/agent_policies/${SYNTHETICS_POLICY_ID}`, { space: space.id });
   } catch (err) {
     ignoreMissing(err);
     await kbnFetch('/api/fleet/agent_policies', {
       method: 'POST',
+      space: space.id,
       body: { id: SYNTHETICS_POLICY_ID, name: 'Demo synthetics', namespace: 'default', monitoring_enabled: [] },
     });
   }
-  const locations = await kbnFetch('/api/synthetics/private_locations');
-  const location = locations.find((loc) => loc.label === SYNTHETICS_LOCATION) ?? await kbnFetch('/api/synthetics/private_locations', {
+  return kbnFetch('/api/synthetics/private_locations', {
     method: 'POST',
-    body: { label: SYNTHETICS_LOCATION, agentPolicyId: SYNTHETICS_POLICY_ID, spaces: ['*'] },
+    space: space.id,
+    body: { label: SYNTHETICS_LOCATION, agentPolicyId: SYNTHETICS_POLICY_ID, spaces: [space.id] },
   });
+}
+
+async function seedSynthetics(space) {
+  const locations = await kbnFetch('/api/synthetics/private_locations', { space: space.id });
+  const location = locations.find((loc) => loc.label === SYNTHETICS_LOCATION) ?? await createPrivateLocation(space);
 
   const monitors = [
     { name: 'Demo frontend', type: 'http', urls: 'https://www.elastic.co', down: () => false },
