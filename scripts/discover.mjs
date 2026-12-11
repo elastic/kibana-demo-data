@@ -13,6 +13,8 @@
  *  - two more dashboards per space: an "Embeddables Showcase" (Lens charts,
  *    ES|QL charts, Discover, aiops, controls, links, image) and an "Edge Cases"
  *    dashboard (errors, missing references, no data, odd sizes/markup, ...)
+ *  - in the oblt space, an "Observability Embeddables" dashboard (ML,
+ *    Synthetics, SLOs) with an ML job, Synthetics monitors + pings and SLOs
  *
  * Every tab and the dashboard store an explicit time_range, so they show
  * data regardless of the viewer's own default time range - as long as
@@ -25,6 +27,7 @@
 import { parseArgs } from 'node:util';
 import { existsSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const { values } = parseArgs({
@@ -720,6 +723,192 @@ async function createDemoDashboards(space, dataViewId, sessionId) {
   }
 }
 
+// ---- Observability dashboard: ML, Synthetics and SLO embeddables, with data ----
+// Created in the oblt space only: Synthetics and SLOs are Observability features.
+const OBLT_SPACE = SPACES.find((space) => space.solution === 'oblt');
+const ML_JOB_ID = 'demo-discover-logs-count';
+const ML_DATAFEED_ID = `datafeed-${ML_JOB_ID}`;
+const SYNTHETICS_POLICY_ID = 'demo-synthetics-policy';
+const SYNTHETICS_LOCATION = 'Demo location';
+// Staleness is judged against the schedule, so a long one keeps the synthetic pings "current" for hours.
+const SYNTHETICS_SCHEDULE_MINUTES = 240;
+const getObservabilityDashboardId = (space) => `demo-observability-dashboard-${space.id}`;
+const getSloId = (space, name) => `demo-${name}-${space.id}`;
+
+// Monitors only accept UUID ids; derive a stable v4-shaped one so re-runs replace the same monitor.
+const stableUuid = (seed) => createHash('sha256').update(seed).digest('hex').slice(0, 32)
+  .replace(/^(.{8})(.{4}).(.{3}).(.{3})(.{12})$/, '$1-$2-4$3-8$4-$5');
+const ignoreMissing = (err) => { if (!/-> 404:/.test(err.message)) throw err; };
+
+async function seedMlJob() {
+  // Jobs are global and the logs index is recreated every run, so recreate the job too.
+  log(`Creating anomaly detection job "${ML_JOB_ID}"...`);
+  await esFetch(`/_ml/anomaly_detectors/${ML_JOB_ID}?force=true`, { method: 'DELETE' }).catch(ignoreMissing);
+  await esFetch(`/_ml/anomaly_detectors/${ML_JOB_ID}`, {
+    method: 'PUT',
+    body: {
+      description: 'Demo: log volume per service',
+      analysis_config: {
+        bucket_span: '5m',
+        detectors: [{ function: 'count', partition_field_name: 'service.name' }],
+        influencers: ['service.name', 'host.name'],
+      },
+      data_description: { time_field: '@timestamp' },
+      model_plot_config: { enabled: true },
+      datafeed_config: { datafeed_id: ML_DATAFEED_ID, indices: [LOGS_INDEX], query: { match_all: {} } },
+    },
+  });
+  await esFetch(`/_ml/anomaly_detectors/${ML_JOB_ID}/_open`, { method: 'POST' });
+  await esFetch(`/_ml/datafeeds/${ML_DATAFEED_ID}/_start`, { method: 'POST', body: { start: String(LOGS_START), end: String(LOGS_END) } });
+  // Jobs created through Elasticsearch need Kibana saved objects; sync adds them to all spaces.
+  await kbnFetch('/api/ml/saved_objects/sync');
+}
+
+async function seedSynthetics(space) {
+  // A private location needs a Fleet agent policy. No agent runs it: the pings below are synthetic.
+  try {
+    await kbnFetch(`/api/fleet/agent_policies/${SYNTHETICS_POLICY_ID}`);
+  } catch (err) {
+    ignoreMissing(err);
+    await kbnFetch('/api/fleet/agent_policies', {
+      method: 'POST',
+      body: { id: SYNTHETICS_POLICY_ID, name: 'Demo synthetics', namespace: 'default', monitoring_enabled: [] },
+    });
+  }
+  const locations = await kbnFetch('/api/synthetics/private_locations');
+  const location = locations.find((loc) => loc.label === SYNTHETICS_LOCATION) ?? await kbnFetch('/api/synthetics/private_locations', {
+    method: 'POST',
+    body: { label: SYNTHETICS_LOCATION, agentPolicyId: SYNTHETICS_POLICY_ID, spaces: ['*'] },
+  });
+
+  const monitors = [
+    { name: 'Demo frontend', type: 'http', urls: 'https://www.elastic.co', down: () => false },
+    { name: 'Demo checkout', type: 'http', urls: 'https://checkout.example.invalid', down: () => true },
+    // Flaky: down for one hour in the middle of the window, up now.
+    { name: 'Demo database', type: 'tcp', hosts: 'db.example.invalid:5432', down: (i) => i >= 40 && i < 52 },
+  ];
+  const lines = [];
+  const ids = [];
+  for (const { down, ...monitor } of monitors) {
+    const id = stableUuid(`${monitor.name}-${space.id}`);
+    ids.push(id);
+    await kbnFetch(`/api/synthetics/monitors/${id}`, { method: 'DELETE', space: space.id }).catch(ignoreMissing);
+    await kbnFetch(`/api/synthetics/monitors?id=${id}`, {
+      method: 'POST',
+      space: space.id,
+      body: { ...monitor, schedule: SYNTHETICS_SCHEDULE_MINUTES, private_locations: [location.id], tags: ['demo'] },
+    });
+    // One summary ping every 5 minutes over the logs window, the shape Heartbeat writes.
+    for (let i = 0; i < LOG_BUCKET_COUNT; i++) {
+      const timestamp = LOGS_START + (i + 1) * LOG_BUCKET_INTERVAL_MS;
+      const status = down(i) ? 'down' : 'up';
+      const doc = {
+        '@timestamp': new Date(timestamp).toISOString(),
+        config_id: id,
+        meta: { space_id: space.id },
+        monitor: {
+          id, name: monitor.name, type: monitor.type, status, check_group: `${id}-${i}`,
+          duration: { us: 50_000 + (i * 7919) % 400_000 },
+          timespan: { gte: new Date(timestamp).toISOString(), lt: new Date(timestamp + LOG_BUCKET_INTERVAL_MS).toISOString() },
+        },
+        observer: { name: location.id, geo: { name: location.label } },
+        summary: { up: status === 'up' ? 1 : 0, down: status === 'down' ? 1 : 0, final_attempt: true },
+        state: { id: `${id}-state`, status, checks: 1, up: status === 'up' ? 1 : 0, down: status === 'down' ? 1 : 0 },
+        ...(monitor.urls && { url: { full: monitor.urls } }),
+        ...(status === 'down' && { error: { type: 'io', message: 'connection refused' } }),
+        event: { dataset: monitor.type },
+        data_stream: { type: 'synthetics', dataset: monitor.type, namespace: 'default' },
+      };
+      lines.push(JSON.stringify({ create: { _index: `synthetics-${monitor.type}-default` } }), JSON.stringify(doc));
+    }
+  }
+  // Drop pings from earlier runs of these monitors only, so re-runs don't pile up duplicates.
+  await esFetch('/synthetics-*/_delete_by_query?refresh=true&ignore_unavailable=true&allow_no_indices=true', {
+    method: 'POST', body: { query: { terms: { config_id: ids } } },
+  });
+  await esBulk(lines);
+  log(`Seeded ${monitors.length} Synthetics monitors with ${lines.length / 2} pings in space "${space.id}".`);
+}
+
+async function seedSlos(space) {
+  const slos = [
+    // ~80% good vs a 99% target: violated, with a burn rate high enough to alert.
+    { name: 'availability', title: 'Demo: request availability', good: 'log.level : ("info" or "warn")', target: 0.99 },
+    // ~75% good vs a 70% target: healthy.
+    { name: 'latency', title: 'Demo: requests under 1.5s', good: 'response_time_ms < 1500', target: 0.7 },
+  ];
+  for (const slo of slos) {
+    const id = getSloId(space, slo.name);
+    await kbnFetch(`/api/observability/slos/${id}`, { method: 'DELETE', space: space.id }).catch(ignoreMissing);
+    await kbnFetch('/api/observability/slos', {
+      method: 'POST',
+      space: space.id,
+      body: {
+        id,
+        name: slo.title,
+        description: `Demo SLO over ${LOGS_INDEX}`,
+        indicator: { type: 'sli.kql.custom', params: { index: LOGS_INDEX, good: slo.good, total: '', filter: '', timestampField: '@timestamp' } },
+        timeWindow: { duration: '7d', type: 'rolling' },
+        budgetingMethod: 'occurrences',
+        objective: { target: slo.target },
+        tags: ['demo'],
+      },
+    });
+  }
+
+  // The SLO alerts panel needs alerts: a burn rate rule on the violated SLO fires within a minute.
+  const sloId = getSloId(space, 'availability');
+  const ruleId = `demo-burn-rate-${space.id}`;
+  await kbnFetch(`/api/alerting/rule/${ruleId}`, { method: 'DELETE', space: space.id }).catch(ignoreMissing);
+  await kbnFetch(`/api/alerting/rule/${ruleId}`, {
+    method: 'POST',
+    space: space.id,
+    body: {
+      name: 'Demo: availability burn rate',
+      rule_type_id: 'slo.rules.burnRate',
+      consumer: 'slo',
+      schedule: { interval: '1m' },
+      params: {
+        sloId,
+        windows: [{
+          id: 'high', burnRateThreshold: 14.4, maxBurnRateThreshold: 100, actionGroup: 'slo.burnRate.alert',
+          longWindow: { value: 1, unit: 'h' }, shortWindow: { value: 5, unit: 'm' },
+        }],
+      },
+      actions: [],
+    },
+  });
+  log(`Seeded ${slos.length} SLOs and a burn rate rule in space "${space.id}".`);
+}
+
+async function createObservabilityDashboard(space, dataViewId) {
+  const grid = (x, y, w, h) => ({ x, y, w, h });
+  const panel = (type, config, g) => ({ type, grid: g, config });
+  const availability = getSloId(space, 'availability');
+  const body = {
+    title: 'Observability Embeddables',
+    description: 'ML anomaly detection, Synthetics and SLO embeddables, backed by a demo ML job, Synthetics monitors and SLOs.',
+    time_range: RECENT_TIME_RANGE,
+    panels: [
+      panel('markdown', { content: `## Observability embeddables\nML job \`${ML_JOB_ID}\`, Synthetics monitors tagged \`demo\` and two demo SLOs, all over \`${LOGS_INDEX}\` data. SLO alerts appear about a minute after setup.` }, grid(0, 0, 48, 4)),
+      panel('ml_anomaly_swimlane', { title: 'Anomaly swim lane (overall)', job_ids: [ML_JOB_ID], swimlane_type: 'overall' }, grid(0, 4, 24, 10)),
+      panel('ml_anomaly_swimlane', { title: 'Anomaly swim lane (by service)', job_ids: [ML_JOB_ID], swimlane_type: 'viewBy', view_by: 'service.name' }, grid(24, 4, 24, 10)),
+      panel('ml_anomaly_charts', { title: 'Anomaly charts', job_ids: [ML_JOB_ID], max_series_to_plot: 4 }, grid(0, 14, 24, 16)),
+      panel('ml_single_metric_viewer', { title: 'Single metric viewer: payments', job_ids: [ML_JOB_ID], selected_detector_index: 0, selected_entities: { 'service.name': 'payments' } }, grid(24, 14, 24, 16)),
+      panel('field_stats_table', { title: 'Field statistics', view_type: 'dataview', data_view_id: dataViewId, show_distributions: true }, grid(0, 30, 48, 14)),
+      panel('synthetics_stats_overview', { title: 'Synthetics stats overview' }, grid(0, 44, 16, 8)),
+      panel('synthetics_monitors', { title: 'Synthetics monitors', view: 'cardView', filters: { tags: [{ label: 'demo', value: 'demo' }] } }, grid(16, 44, 32, 12)),
+      panel('slo_overview', { title: 'SLO overview: availability', overview_mode: 'single', slo_id: availability }, grid(0, 56, 12, 8)),
+      panel('slo_overview', { title: 'SLO overview: by status', overview_mode: 'groups', group_filters: { group_by: 'status' } }, grid(12, 56, 36, 8)),
+      panel('slo_error_budget', { title: 'SLO error budget', slo_id: availability }, grid(0, 64, 24, 12)),
+      panel('slo_burn_rate', { title: 'SLO burn rate', slo_id: availability, duration: '6h' }, grid(24, 64, 24, 12)),
+      panel('slo_alerts', { title: 'SLO alerts', slos: [{ slo_id: availability }] }, grid(0, 76, 48, 14)),
+    ],
+  };
+  const result = await kbnFetch(`/api/dashboards/${getObservabilityDashboardId(space)}`, { method: 'PUT', space: space.id, body });
+  log(`Upserted dashboard "${result.id}" ("${body.title}") in space "${space.id}".`);
+}
+
 async function main() {
   await waitForServices();
   seedTraces();
@@ -734,12 +923,19 @@ async function main() {
     const sessionId = await createDiscoverSession(space, dataViewId);
     await createDashboard(space, sessionId);
     await createDemoDashboards(space, dataViewId, sessionId);
+    if (space === OBLT_SPACE) {
+      await seedMlJob();
+      await seedSynthetics(space);
+      await seedSlos(space);
+      await createObservabilityDashboard(space, dataViewId);
+    }
   }
 
   log('Discover demo dataset installed. Open the Discover sessions:');
   for (const space of SPACES) log(`Demo session: ${KIBANA_URL}${DEV_PREFIX}/s/${space.id}/app/discover#/view/${getDiscoverSessionId(space)}`);
   for (const space of SPACES) {
-    for (const id of [getShowcaseDashboardId(space), getEdgeCasesDashboardId(space)]) log(`Demo dashboard: ${KIBANA_URL}${DEV_PREFIX}/s/${space.id}/app/dashboards#/view/${id}`);
+    const ids = [getShowcaseDashboardId(space), getEdgeCasesDashboardId(space), ...(space === OBLT_SPACE ? [getObservabilityDashboardId(space)] : [])];
+    for (const id of ids) log(`Demo dashboard: ${KIBANA_URL}${DEV_PREFIX}/s/${space.id}/app/dashboards#/view/${id}`);
   }
 }
 
