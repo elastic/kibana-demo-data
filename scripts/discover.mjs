@@ -672,7 +672,7 @@ function buildDashboards(space, dataViewId, sessionId) {
         { type: 'aiops_log_rate_analysis', grid: grid(0, 12, 24, 14), config: { data_view_id: dataViewId } },
         { type: 'aiops_pattern_analysis', grid: grid(24, 12, 24, 14), config: { data_view_id: dataViewId, field_name: 'message' } },
       ]),
-      section('Custom visualizations', 9, '**vega** (a Vega-Lite spec querying Elasticsearch) and **custom_content** (an ES|QL query rendered through a Liquid HTML template).', [
+      section('Custom visualizations', 9, '**vega** (a Vega-Lite spec querying Elasticsearch) and **custom_content** (ES|QL queries rendered through Liquid HTML templates: a bar list and a ramen bowl).', [
         {
           type: 'vega', grid: grid(0, 0, 24, 12),
           config: {
@@ -694,6 +694,14 @@ function buildDashboards(space, dataViewId, sessionId) {
             title: 'Custom content: requests by service',
             esql_query: [`FROM ${LOGS_INDEX} | STATS c = COUNT() BY service.name | SORT c DESC`],
             template: '{% for row in rows %}<div style="margin:4px 0">{{ row["service.name"].value }} <div style="background:#0b64dd;height:8px;width:{{ row["c"].pct }}%"></div></div>{% endfor %}',
+          },
+        },
+        {
+          type: 'custom_content', grid: grid(0, 12, 48, 8),
+          config: {
+            title: 'Custom content: ramen',
+            esql_query: ['ROW dish = "🍜"'],
+            template: '<div style="display:flex;align-items:center;justify-content:center;height:100%;font-size:96px">{{ rows[0]["dish"].value }}</div>',
           },
         },
       ]),
