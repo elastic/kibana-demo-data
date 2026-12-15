@@ -662,9 +662,8 @@ function buildDashboards(space, dataViewId, sessionId) {
         vis({ type: 'waffle', data_source: dsl, metrics: [{ operation: 'count' }], group_by: [terms('log.level')] }, grid(24, 36, 12, 12)),
         vis({ type: 'tag_cloud', data_source: dsl, metric: { operation: 'count' }, tag_by: terms('url.path', 20) }, grid(36, 36, 12, 12)),
       ]),
-      section('Data exploration', 7, '**field_stats_table** (data view and ES|QL) and **discover_session** (the multi-tab "Discover Demo" session).', [
-        { type: 'field_stats_table', grid: grid(0, 0, 24, 12), config: { view_type: 'dataview', data_view_id: dataViewId, show_distributions: true } },
-        { type: 'field_stats_table', grid: grid(24, 0, 24, 12), config: { view_type: 'esql', query: { esql: `FROM ${LOGS_INDEX}` } } },
+      section('Data exploration', 7, '**field_stats_table** and **discover_session** (the multi-tab "Discover Demo" session).', [
+        { type: 'field_stats_table', grid: grid(0, 0, 48, 12), config: { view_type: 'dataview', data_view_id: dataViewId, show_distributions: true } },
         { type: 'discover_session', grid: grid(0, 12, 48, 16), config: { ref_id: sessionId } },
       ]),
       section('AIOps', 8, '**aiops_change_point_chart**, **aiops_log_rate_analysis**, **aiops_pattern_analysis** and Discover\'s ES|QL **change_point_grid**.', [
